@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AllDebrid RS
+Comment=AllDebrid download manager
+Exec=@BIN@
+Icon=alldebrid
+Terminal=false
+Categories=Network;FileTransfer;

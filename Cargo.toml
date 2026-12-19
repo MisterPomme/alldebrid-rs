@@ -1,0 +1,18 @@
+[package]
+name = "alldebrid-rs"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+ureq = "2"
+aes-gcm = "0.10"
+generic-array = "0.14"
+tray-icon = "0.18"
+tao = "0.30"
+image = { version = "0.24", default-features = false, features = ["png"] }
+gtk = "0.18"
+
+[[bin]]
+name = "alldebrid"
+path = "src/main.rs"
+
