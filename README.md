@@ -36,6 +36,18 @@ The tray spawns the server itself with `--server` when you click Start.
 Installs a .desktop entry pointing at the built binary and copies the icon
 into the hicolor theme. Re-run after moving the folder.
 
+## Settings
+
+The tray menu has a "Settings" entry opening a small window with:
+
+- Start with the session: writes or removes the autostart .desktop entry.
+- Start the server at launch: when the app starts with the session, also
+  start the web server right away.
+- Listen port: test it (free / busy) and change it; the server binds this
+  port (default 8091).
+- Language: default language of the web UI and of the tray menu
+  (fr/en/es/de/it/pt); the tray pushes it to the running server.
+
 ## Configuration
 
 Stored in `~/.config/alldebrid-rs/`:

@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 // Persistent settings: download dir, AllDebrid key (encrypted), concurrency, host subfolders.
 #[derive(Clone)]
-struct Settings { download_dir: String, api_key: String, concurrency: usize, host_dirs: bool }
+struct Settings { download_dir: String, api_key: String, concurrency: usize, host_dirs: bool, port: u16, auto_server: bool, lang: String }
 
 #[derive(Clone)]
 struct Dl { id: usize, url: String, name: String, status: String, done: u64, total: u64, error: String, direct: String, auto: bool, spd: u64 }
 struct Lnk { id: usize, url: String, status: String, need: bool }
 
 // In-memory state: settings, downloads, pasted links, ids, semaphore, cancel list, overwrite decisions, speed, pause flag.
-static SETTINGS: Mutex<Settings> = Mutex::new(Settings { download_dir: String::new(), api_key: String::new(), concurrency: 3, host_dirs: true });
+static SETTINGS: Mutex<Settings> = Mutex::new(Settings { download_dir: String::new(), api_key: String::new(), concurrency: 3, host_dirs: true, port: 8091, auto_server: false, lang: String::new() });
 static DLS: Mutex<Vec<Dl>> = Mutex::new(Vec::new());
 static LINKS: Mutex<Vec<Lnk>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -101,10 +101,14 @@ fn load_settings() {
             if let Some(v) = line.strip_prefix("key=") { s.api_key = dec_key(v).unwrap_or_else(|| v.to_string()); }
             if let Some(v) = line.strip_prefix("nb_dl=").or_else(|| line.strip_prefix("conc=")) { s.concurrency = v.parse().unwrap_or(3); }
             if let Some(v) = line.strip_prefix("hostdirs=") { s.host_dirs = v == "1"; }
+            if let Some(v) = line.strip_prefix("port=") { s.port = v.parse().unwrap_or(8091); }
+            if let Some(v) = line.strip_prefix("autoser=") { s.auto_server = v == "1"; }
+            if let Some(v) = line.strip_prefix("lang=") { s.lang = v.to_string(); }
         }
     }
     if s.download_dir.is_empty() { s.download_dir = std::env::var("DOWNLOAD_DIR").unwrap_or_else(|_| format!("{}/Downloads", std::env::var("HOME").unwrap_or_default())); }
     if s.api_key.is_empty() { s.api_key = std::env::var("ALLDEBRID_API_KEY").unwrap_or_default(); }
+    if s.lang.is_empty() { s.lang = "fr".to_string(); }
 }
 // Persist settings, keeping the file at mode 0600.
 fn save_settings() {
@@ -112,7 +116,7 @@ fn save_settings() {
     let dir = format!("{}/.config/alldebrid-rs", std::env::var("HOME").unwrap_or_default());
     let _ = fs::create_dir_all(&dir);
     let path = config_path();
-    let _ = fs::write(&path, format!("dir={}\nkey={}\nnb_dl={}\nhostdirs={}\n", s.download_dir, enc_key(&s.api_key), s.concurrency, s.host_dirs as u8));
+    let _ = fs::write(&path, format!("dir={}\nkey={}\nnb_dl={}\nhostdirs={}\nport={}\nautoser={}\nlang={}\n", s.download_dir, enc_key(&s.api_key), s.concurrency, s.host_dirs as u8, s.port, s.auto_server as u8, s.lang));
     use std::os::unix::fs::PermissionsExt;
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
 }
@@ -187,8 +191,9 @@ fn main() {
 fn server() {
     load_settings();
     load_history();
-    let listener = TcpListener::bind("127.0.0.1:8091").unwrap();
-    println!("alldebrid-rs sur http://127.0.0.1:8091");
+    let port = SETTINGS.lock().unwrap().port;
+    let listener = TcpListener::bind(format!("127.0.0.1:{}", port)).unwrap();
+    println!("alldebrid-rs sur http://127.0.0.1:{}", port);
     for stream in listener.incoming() { if let Ok(s) = stream { thread::spawn(|| handle(s)); } }
 }
 
@@ -219,7 +224,7 @@ fn handle(mut s: TcpStream) {
 
     let route = path.split('?').next().unwrap_or(path).to_string();
     let (code, ctype, resp) = match (method, route.as_str()) {
-        ("GET", "/") => (200, "text/html; charset=utf-8", INDEX.to_string()),
+        ("GET", "/") => (200, "text/html; charset=utf-8", INDEX.replace("SVRLANG", &SETTINGS.lock().unwrap().lang)),
         ("GET", "/api/health") => (200, "application/json", r#"{"ok":true}"#.to_string()),
         ("GET", "/api/settings") => { let s = SETTINGS.lock().unwrap(); (200, "application/json", format!("{{\"download_dir\":\"{}\",\"concurrency\":{},\"has_key\":{},\"host_dirs\":{}}}", jesc(&s.download_dir), s.concurrency, !s.api_key.is_empty(), s.host_dirs)) }
         ("POST", "/api/settings") => {
@@ -228,6 +233,7 @@ fn handle(mut s: TcpStream) {
             if let Some(v) = field(&body_str, "api_key") { if !v.is_empty() { s.api_key = v; } }
             if let Some(v) = field(&body_str, "concurrency") { if let Ok(n) = v.parse() { s.concurrency = n; } }
             if let Some(v) = field(&body_str, "host_dirs") { s.host_dirs = v == "true" || v == "1"; }
+            if let Some(v) = field(&body_str, "lang") { s.lang = v; }
             *SEM.lock().unwrap() = None; drop(s); save_settings();
             (200, "application/json", r#"{"ok":true}"#.to_string())
         }
@@ -775,7 +781,7 @@ async function cancelAllL(){await fetch('/api/links/cancelall',{method:'POST'});
 async function sendL(id){unck();await fetch('/api/links/send',{method:'POST',body:JSON.stringify({id})});refreshL();refresh();}
 async function rmL(id){await fetch('/api/links/remove',{method:'POST',body:JSON.stringify({id})});refreshL();}
 async function cleanL(){await fetch('/api/links/clean',{method:'POST'});refreshL();}
-let lang=localStorage.getItem('lang')||'fr';
+let lang=localStorage.getItem('lang')||'SVRLANG';let svr='SVRLANG';if(localStorage.getItem('langv')!==svr){lang=svr;localStorage.setItem('lang',svr);localStorage.setItem('langv',svr);}
 const t=k=>L[lang][k]||L.fr[k];
 const st=s=>(ST[lang][s]||ST.fr[s]||s);
 function applyLang(){document.querySelectorAll('[data-i18n]').forEach(e=>e.textContent=t(e.dataset.i18n));document.querySelectorAll('[data-i18n-ph]').forEach(e=>e.placeholder=t(e.dataset.i18nPh));document.getElementById('lang').value=lang;}
