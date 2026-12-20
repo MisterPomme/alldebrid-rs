@@ -468,44 +468,53 @@ fn run(id: usize, url: String, key: String, dir: String) {
     }
 }
 
+// A URL ending with a known file extension is a normal direct link:
+// download it from the host, no AllDebrid unlock needed.
+fn direct_link(url: &str) -> bool {
+    let path = url.split("://").nth(1).unwrap_or(url).split(['?', '#']).next().unwrap_or("");
+    matches!(path.rsplit('.').next(), Some(e)
+        if ["zip", "mkv", "mp4", "avi", "mov", "webm", "ts", "tar", "gz", "xz", "bz2", "7z", "rar", "pdf", "epub", "iso", "exe", "apk", "dmg", "png", "jpg", "jpeg", "gif", "webp", "mp3", "flac", "ogg", "wav", "bin"].contains(&e))
+}
+
 fn download(id: usize, url: &str, key: &str, dir: &str) -> Result<u64, String> {
-    if key.is_empty() { return Err("ALLDEBRID_API_KEY non défini".into()); }
-    set(id, "unlocking", 0, 0, "");
-    let resp = ureq::post("https://api.alldebrid.com/v4/link/unlock")
-        .set("Authorization", &format!("Bearer {}", key))
-        .timeout(Duration::from_secs(20))
-        .send_form(&[("link", url)]).map_err(|e| e.to_string())?;
-    let text = resp.into_string().map_err(|e| e.to_string())?;
-    let i = match text.find("\"link\":\"") {
-        Some(i) => i,
-        None => {
-            // API error (rate limit, etc.) is not a dead link: surface it.
-            if let Some(e) = text.find("\"code\":\"") {
-                let r = &text[e + 8..];
-                let c: String = r.chars().take_while(|c| *c != '"').collect();
-                set(id, "error", 0, 0, &c);
-                return Err(c);
+    let (direct, filesize, name0) = if direct_link(url) {
+        (url.to_string(), 0u64, url_name(url))
+    } else if key.is_empty() {
+        (url.to_string(), 0u64, url_name(url))
+    } else {
+        set(id, "unlocking", 0, 0, "");
+        let resp = ureq::post("https://api.alldebrid.com/v4/link/unlock")
+            .set("Authorization", &format!("Bearer {}", key))
+            .timeout(Duration::from_secs(20))
+            .send_form(&[("link", url)]).map_err(|e| e.to_string())?;
+        let text = resp.into_string().map_err(|e| e.to_string())?;
+        let opt = match text.find("\"link\":\"") {
+            Some(i) => {
+                let rest = &text[i + 8..];
+                let q = rest.find('"').ok_or("lien mal formé")?;
+                let direct = rest[..q].replace("\\/", "/");
+                let filesize: u64 = text.find("\"filesize\":").and_then(|i| { let r = &text[i + 10..]; let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect(); d.parse().ok() }).unwrap_or(0);
+                // A link that unlocks but has filesize 0 is dead: AllDebrid returns a "link" with no content.
+                if filesize == 0 { set(id, "dead", 0, 0, ""); return Ok(0); }
+                let name0 = match text.find("\"filename\":\"") {
+                    Some(i) => {
+                        let r = &text[i + 12..]; let mut s = String::new(); let mut it = r.chars();
+                        while let Some(c) = it.next() { if c == '\\' { match it.next() { Some('"') => s.push('"'), Some('\\') => s.push('\\'), Some('u') => { let mut h = String::new(); for _ in 0..4 { if let Some(x) = it.next() { h.push(x); } } match u32::from_str_radix(&h, 16) { Ok(v) => s.push(char::from_u32(v).unwrap_or('?')), Err(_) => s.push_str(&h), } } Some(c2) => s.push(c2), None => break } } else if c == '"' { break } else { s.push(c); } }
+                        if s.is_empty() { url_name(url) } else { s }
+                    }
+                    None => url_name(url),
+                };
+                Some((direct, filesize, name0))
             }
-            set(id, "dead", 0, 0, "");
-            return Ok(0);
+            // No link returned (unsupported host, plain page): fall back to a direct download.
+            None => None,
+        };
+        match opt {
+            Some(x) => x,
+            None => (url.to_string(), 0u64, url_name(url)),
         }
     };
-    let rest = &text[i + 8..];
-    let q = rest.find('"').ok_or("lien mal formé")?;
-    let direct = rest[..q].replace("\\/", "/");
-    if let Some(d) = DLS.lock().unwrap().iter_mut().find(|d| d.id == id) { d.direct = direct.clone(); }
-    let filesize: u64 = text.find("\"filesize\":").and_then(|i| { let r = &text[i + 10..]; let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect(); d.parse().ok() }).unwrap_or(0);
-    // A link that unlocks but has filesize 0 is dead: AllDebrid returns a "link" with no content.
-    if filesize == 0 { set(id, "dead", 0, 0, ""); return Ok(0); }
-    let name0 = match text.find("\"filename\":\"") {
-        Some(i) => {
-            let r = &text[i + 12..]; let mut s = String::new(); let mut it = r.chars();
-            while let Some(c) = it.next() { if c == '\\' { match it.next() { Some('"') => s.push('"'), Some('\\') => s.push('\\'), Some('u') => { let mut h = String::new(); for _ in 0..4 { if let Some(x) = it.next() { h.push(x); } } match u32::from_str_radix(&h, 16) { Ok(v) => s.push(char::from_u32(v).unwrap_or('?')), Err(_) => s.push_str(&h), } } Some(c2) => s.push(c2), None => break } } else if c == '"' { break } else { s.push(c); } }
-            if s.is_empty() { url_name(url) } else { s }
-        }
-        None => url_name(url),
-    };
-    if let Some(d) = DLS.lock().unwrap().iter_mut().find(|d| d.id == id) { d.name = name0.clone(); }
+    if let Some(d) = DLS.lock().unwrap().iter_mut().find(|d| d.id == id) { d.direct = direct.clone(); d.name = name0.clone(); }
     let host = url.split("://").nth(1).and_then(|s| s.split('/').next()).unwrap_or("dl").to_string();
     let dir2 = if SETTINGS.lock().unwrap().host_dirs { format!("{}/{}", dir, host) } else { dir.to_string() };
     let _ = fs::create_dir_all(&dir2);
