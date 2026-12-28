@@ -680,6 +680,19 @@ fn download(id: usize, url: &str, key: &str, dir: &str) -> Result<u64, String> {
     drop(out);
     let sz = fs::metadata(&path0).map(|m| m.len()).unwrap_or(0);
     if known && sz != filesize { let _ = fs::remove_file(&path0); return Err(format!("taille incohérente {} != {}", sz, filesize)); }
+    // Direct fallback on an unsupported host can return the host's HTML page instead of a file.
+    if !known && sz < 1048576 {
+        if let Ok(mut pf) = fs::File::open(&path0) {
+            use std::io::Read;
+            let mut probe = [0u8; 512];
+            let n = pf.read(&mut probe).unwrap_or(0);
+            let s = String::from_utf8_lossy(&probe[..n]).to_lowercase();
+            if s.starts_with("<!doctype") || s.starts_with("<html") {
+                let _ = fs::remove_file(&path0);
+                return Err("page HTML reçue au lieu du fichier (hôte non supporté par AllDebrid)".into());
+            }
+        }
+    }
     Ok(sz)
 }
 
