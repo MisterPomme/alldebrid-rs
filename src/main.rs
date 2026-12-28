@@ -297,10 +297,10 @@ fn handle(mut s: TcpStream) {
             DEC.lock().unwrap().push((id, mode));
             DECV.notify_all();
             if !WAITING.lock().unwrap().contains(&id) {
+                // Read SETTINGS before DLS: never hold DLS while waiting on SETTINGS.
+                let (key, dir) = { let s = SETTINGS.lock().unwrap(); (s.api_key.clone(), s.download_dir.clone()) };
                 if let Some(d) = DLS.lock().unwrap().iter().find(|d| d.id == id) {
                     let url = d.url.clone();
-                    let key = SETTINGS.lock().unwrap().api_key.clone();
-                    let dir = SETTINGS.lock().unwrap().download_dir.clone();
                     thread::spawn(move || run(id, url, key, dir));
                 }
             }
@@ -308,12 +308,14 @@ fn handle(mut s: TcpStream) {
         }
         ("POST", "/api/retry") => {
             let id: usize = field(&body_str, "id").and_then(|v| v.parse().ok()).unwrap_or(0);
-            let (url, key, dir) = {
+            // Read SETTINGS before DLS: never hold DLS while waiting on SETTINGS.
+            let (key, dir) = { let s = SETTINGS.lock().unwrap(); (s.api_key.clone(), s.download_dir.clone()) };
+            let url = {
                 let g = DLS.lock().unwrap();
                 match g.iter().find(|d| d.id == id) {
                     // Only retry finished entries: a second run on the same file would race the first.
-                    Some(d) if matches!(d.status.as_str(), "error" | "abandoned" | "dead") => (d.url.clone(), SETTINGS.lock().unwrap().api_key.clone(), SETTINGS.lock().unwrap().download_dir.clone()),
-                    _ => (String::new(), String::new(), String::new()),
+                    Some(d) if matches!(d.status.as_str(), "error" | "abandoned" | "dead") => d.url.clone(),
+                    _ => String::new(),
                 }
             };
             if url.is_empty() { (404, "application/json", r#"{"ok":false}"#.to_string()) } else {
