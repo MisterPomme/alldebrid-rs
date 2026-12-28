@@ -238,9 +238,11 @@ fn handle(mut s: TcpStream) {
             (200, "application/json", r#"{"ok":true}"#.to_string())
         }
         ("GET", "/api/status") => {
+            // Lock PAUSED before DLS everywhere: the download loop takes PAUSED then set() takes DLS.
+            let paused = *PAUSED.lock().unwrap();
             let g = DLS.lock().unwrap();
             let arr: Vec<String> = g.iter().map(|d| { let eta = if d.status == "downloading" { if d.spd > 0 && d.total > d.done { (d.total - d.done) / d.spd } else { 0 } } else { 0 }; format!("{{\"id\":{},\"url\":\"{}\",\"name\":\"{}\",\"status\":\"{}\",\"done\":{},\"total\":{},\"error\":\"{}\",\"direct\":\"{}\",\"eta\":{}}}", d.id, jesc(&d.url), jesc(&d.name), d.status, d.done, d.total, jesc(&d.error), jesc(&d.direct), eta) }).collect();
-            (200, "application/json", format!("{{\"downloads\":[{}],\"paused\":{}}}", arr.join(","), *PAUSED.lock().unwrap()))
+            (200, "application/json", format!("{{\"downloads\":[{}],\"paused\":{}}}", arr.join(","), paused))
         }
         ("POST", "/api/add") => {
             let urls = parse_urls(&body_str);
@@ -303,6 +305,22 @@ fn handle(mut s: TcpStream) {
                 }
             }
             (200, "application/json", r#"{"ok":true}"#.to_string())
+        }
+        ("POST", "/api/retry") => {
+            let id: usize = field(&body_str, "id").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let (url, key, dir) = {
+                let g = DLS.lock().unwrap();
+                match g.iter().find(|d| d.id == id) {
+                    // Only retry finished entries: a second run on the same file would race the first.
+                    Some(d) if matches!(d.status.as_str(), "error" | "abandoned" | "dead") => (d.url.clone(), SETTINGS.lock().unwrap().api_key.clone(), SETTINGS.lock().unwrap().download_dir.clone()),
+                    _ => (String::new(), String::new(), String::new()),
+                }
+            };
+            if url.is_empty() { (404, "application/json", r#"{"ok":false}"#.to_string()) } else {
+                if let Some(d) = DLS.lock().unwrap().iter_mut().find(|d| d.id == id) { d.done = 0; d.error = String::new(); d.status = "queued".into(); }
+                thread::spawn(move || run(id, url, key, dir));
+                (200, "application/json", r#"{"ok":true}"#.to_string())
+            }
         }
         ("POST", "/api/remove") => {
             if let Some(i) = body_str.find("\"id\"") {
@@ -424,7 +442,10 @@ fn enqueue(url: String, auto: bool) {
 // Unlock a pasted link: dead if no "link" field; downloaded if the file already exists on disk.
 fn check_link(id: usize, url: String, key: String) {
     let mut need = false;
-    let st = if key.is_empty() { "pending".to_string() } else {
+    let st = if key.is_empty() { "pending".to_string() } else if url.starts_with("magnet:") || direct_link(&url) {
+        // Magnets and direct links do not need an unlock: keep them pending.
+        "pending".to_string()
+    } else {
         match ureq::post("https://api.alldebrid.com/v4/link/unlock")
             .set("Authorization", &format!("Bearer {}", key))
             .timeout(Duration::from_secs(20))
@@ -432,7 +453,7 @@ fn check_link(id: usize, url: String, key: String) {
             Ok(r) => {
                 let t = r.into_string().unwrap_or_default();
                 let fsz: u64 = t.find("\"filesize\":").and_then(|i| { let r = &t[i + 10..]; let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect(); d.parse().ok() }).unwrap_or(0);
-                if !t.contains("\"link\":\"") || fsz == 0 { "dead".to_string() } else {
+                if !t.contains("\"link\":\"") || fsz == 0 { "pending".to_string() } else {
                     let mut name = match t.find("\"filename\":\"") {
                         Some(i) => {
                             let r = &t[i + 12..]; let mut s = String::new(); let mut it = r.chars();
@@ -476,8 +497,49 @@ fn direct_link(url: &str) -> bool {
         if ["zip", "mkv", "mp4", "avi", "mov", "webm", "ts", "tar", "gz", "xz", "bz2", "7z", "rar", "pdf", "epub", "iso", "exe", "apk", "dmg", "png", "jpg", "jpeg", "gif", "webp", "mp3", "flac", "ogg", "wav", "bin"].contains(&e))
 }
 
+// Magnet flow: upload, poll until ready, then take the largest file link.
+fn magnet_unlock(url: &str, key: &str) -> Result<(String, u64, String), String> {
+    let resp = ureq::post("https://api.alldebrid.com/v4/magnet/upload")
+        .set("Authorization", &format!("Bearer {}", key))
+        .timeout(Duration::from_secs(20))
+        .send_form(&[("magnets[0]", url)]).map_err(|e| e.to_string())?;
+    let text = resp.into_string().map_err(|e| e.to_string())?;
+    let mid = text.find("\"id\":").and_then(|i| { let r = text[i + 5..].strip_prefix('"').unwrap_or(&text[i + 5..]).to_string(); let s: String = r.chars().take_while(|c| c.is_ascii_digit()).collect(); if s.is_empty() { None } else { Some(s) } }).ok_or_else(|| format!("magnet: upload {}", text.chars().take(140).collect::<String>()))?;
+    let mut ready = false;
+    for _ in 0..60 {
+        let st = ureq::post("https://api.alldebrid.com/v4.1/magnet/status")
+            .set("Authorization", &format!("Bearer {}", key))
+            .timeout(Duration::from_secs(20))
+            .send_form(&[("id[]", &mid)]).map_err(|e| e.to_string())?;
+        let t = st.into_string().map_err(|e| e.to_string())?;
+        if t.contains("\"status\":4") || t.contains("\"status\":\"4\"") || t.contains("\"processingPerc\":100") { ready = true; break; }
+        thread::sleep(Duration::from_secs(2));
+    }
+    if !ready { return Err("magnet: pas prêt".into()); }
+    let fr = ureq::post("https://api.alldebrid.com/v4/magnet/files")
+        .set("Authorization", &format!("Bearer {}", key))
+        .timeout(Duration::from_secs(20))
+        .send_form(&[("id[]", &mid)]).map_err(|e| e.to_string())?;
+    let ft = fr.into_string().map_err(|e| e.to_string())?;
+    let mut best = (0u64, String::new(), String::new());
+    let mut rest = &ft[..];
+    while let Some(p) = rest.find("\"s\":") {
+        let r = &rest[p + 4..];
+        let sz: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let sz: u64 = sz.parse().unwrap_or(0);
+        let ln = rest[p..].find("\"l\":\"").map(|q| { let r = &rest[p + q + 5..]; r.chars().take_while(|c| *c != '"').collect::<String>() }).unwrap_or_default();
+        let nm = rest[p..].find("\"n\":\"").map(|q| { let r = &rest[p + q + 5..]; r.chars().take_while(|c| *c != '"').collect::<String>() }).unwrap_or_default();
+        if sz > best.0 && !ln.is_empty() { best = (sz, ln, nm); }
+        rest = &rest[p + 4..];
+    }
+    if best.1.is_empty() { return Err("magnet: aucun fichier".into()); }
+    Ok((best.1, best.0, if best.2.is_empty() { "magnet".to_string() } else { best.2 }))
+}
+
 fn download(id: usize, url: &str, key: &str, dir: &str) -> Result<u64, String> {
-    let (direct, filesize, name0) = if direct_link(url) {
+    let (direct, filesize, name0) = if url.starts_with("magnet:") {
+        magnet_unlock(url, key)?
+    } else if direct_link(url) {
         (url.to_string(), 0u64, url_name(url))
     } else if key.is_empty() {
         (url.to_string(), 0u64, url_name(url))
@@ -494,8 +556,6 @@ fn download(id: usize, url: &str, key: &str, dir: &str) -> Result<u64, String> {
                 let q = rest.find('"').ok_or("lien mal formé")?;
                 let direct = rest[..q].replace("\\/", "/");
                 let filesize: u64 = text.find("\"filesize\":").and_then(|i| { let r = &text[i + 10..]; let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect(); d.parse().ok() }).unwrap_or(0);
-                // A link that unlocks but has filesize 0 is dead: AllDebrid returns a "link" with no content.
-                if filesize == 0 { set(id, "dead", 0, 0, ""); return Ok(0); }
                 let name0 = match text.find("\"filename\":\"") {
                     Some(i) => {
                         let r = &text[i + 12..]; let mut s = String::new(); let mut it = r.chars();
@@ -507,7 +567,11 @@ fn download(id: usize, url: &str, key: &str, dir: &str) -> Result<u64, String> {
                 Some((direct, filesize, name0))
             }
             // No link returned (unsupported host, plain page): fall back to a direct download.
-            None => None,
+            // Magnets are not downloadable directly: surface the unlock failure.
+            None => {
+                if url.starts_with("magnet:") { set(id, "error", 0, 0, "unlock"); return Err("unlock".into()); }
+                None
+            }
         };
         match opt {
             Some(x) => x,
@@ -561,7 +625,9 @@ fn download(id: usize, url: &str, key: &str, dir: &str) -> Result<u64, String> {
     }
     let known = filesize > 0;
     eprintln!("[dl] id={} filesize={} known={}", id, filesize, known);
-    let lim = { let mut g = SEM.lock().unwrap(); g.get_or_insert_with(|| Arc::new(Lim::new(SETTINGS.lock().unwrap().concurrency))).clone() };
+    // Read concurrency before taking SEM: /api/settings holds SETTINGS then takes SEM.
+    let conc = SETTINGS.lock().unwrap().concurrency;
+    let lim = { let mut g = SEM.lock().unwrap(); g.get_or_insert_with(|| Arc::new(Lim::new(conc))).clone() };
     lim.acquire();
     let nseg = if known && filesize > 16 * 1024 * 1024 { 4 } else { 1 };
     let done = Arc::new(AtomicU64::new(0));
@@ -582,7 +648,7 @@ fn download(id: usize, url: &str, key: &str, dir: &str) -> Result<u64, String> {
         let d = done.load(Ordering::SeqCst);
         let el = t0.elapsed().as_secs_f64();
         if el > 0.5 { let sp = ((d - last) as f64 / el) as u64; if let Some(x) = DLS.lock().unwrap().iter_mut().find(|x| x.id == id) { x.spd = sp; } last = d; }
-        let paused = *PAUSED.lock().unwrap();
+        let paused = { let p = PAUSED.lock().unwrap(); *p };
         set(id, if paused { "paused" } else { "downloading" }, d, filesize, "");
         if handles.iter().all(|h| h.is_finished()) { break; }
         if CANCEL.lock().unwrap().contains(&id) { break; }
@@ -591,7 +657,14 @@ fn download(id: usize, url: &str, key: &str, dir: &str) -> Result<u64, String> {
     lim.release();
     if CANCEL.lock().unwrap().contains(&id) { for i in 0..nseg { let _ = fs::remove_file(format!("{}/.{}.part{}", dir2, name, i)); } return Err("annulé".into()); }
     let mut err = None;
-    for h in handles { if let Err(e) = h.join() { err = Some(e.downcast_ref::<String>().cloned().unwrap_or_else(|| "segment échoué".to_string())); } }
+    for h in handles {
+        // join() yields Result<Result<(),String>,_>: catch the inner Err too, else segment errors are swallowed.
+        match h.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => err = Some(e),
+            Err(_) => err = Some("segment échoué".to_string()),
+        }
+    }
     if let Some(e) = err { for i in 0..nseg { let _ = fs::remove_file(format!("{}/.{}.part{}", dir2, name, i)); } return Err(e); }
     let mut out = fs::File::create(&path0).map_err(|e| e.to_string())?;
     eprintln!("[dl] concat -> {}", path0);
@@ -632,12 +705,14 @@ fn seg(direct: &str, part: &str, start: u64, end: u64, id: usize, done: Arc<Atom
                 while *p { if CANCEL.lock().unwrap().contains(&id) { return Err("annulé".into()); } p = PAUSEV.wait(p).unwrap(); }
             }
             if CANCEL.lock().unwrap().contains(&id) { return Err("annulé".into()); }
-            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            // A read error (host cut the stream) ends this attempt; the retry logic below resumes the missing range.
+            let n = match reader.read(&mut buf) { Ok(n) => n, Err(_) => break };
             if n == 0 { break; }
             f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             done.fetch_add(n as u64, Ordering::SeqCst);
             got += n as u64;
         }
+        eprintln!("[seg] loop-end got={} tries={} pos={} end={}", got, tries, pos, end);
         // Short transfer (server cut the stream): resume the missing range.
         if end > 0 && pos + got < end && tries < 8 { eprintln!("[seg] retry {} got={} missing={}", part, got, end - pos - got); pos += got; thread::sleep(Duration::from_millis(300)); continue; }
         if end == 0 && got == 0 && tries < 3 { thread::sleep(Duration::from_millis(500)); continue; }
@@ -764,12 +839,12 @@ const TW=()=>`<div style="height:100%;min-height:220px;display:flex;flex-directi
 async function go(){const urls=document.getElementById('u').value.match(/https?:\/\/[^\s"'<>]+/g)||[];await fetch('/api/links/add',{method:'POST',body:JSON.stringify({urls})});document.getElementById('u').value='';refreshL();}
 const MASK='*****************';
 const L={
-fr:{downloads:"Téléchargements",settings:"Réglages",dir:"Télécharger vers",key:"Clé AllDebrid",conc:"Nombre de téléchargements simultanés",download:"Télécharger",browse:"Parcourir…",save:"Sauvegarder la configuration",allIgnore:"Tout ignorer",allDel:"Tout supprimer",allDelFin:"Supprimer terminés",cancel:"Annuler",del:"Supprimer",overwrite:"Écraser",ignore:"Ignorer",rename:"Renommer",ph:"un lien par ligne...",nodir:"Aucun dossier choisi",keyph:"ta clé API",pause:"Tout en pause",resume:"Tout reprendre",stopall:"Tout arrêter",tabLinks:"Liens collés",tabDl:"Téléchargements",add:"Ajouter",send:"Envoyer",clean:"Nettoyer les liens morts",allDl:"Tout télécharger",allCancel:"Tout annuler",force:"Forcer",tipClean:"Retire les liens morts de la liste.",tipCancel:"Vide toute la liste des liens collés.",tipDl:"Télécharge le lien. Si le fichier existe déjà, te propose d'écraser ou d'ignorer.",tipForce:"Télécharge le lien et écrase sans demander le fichier existant.",needPol:"Des fichiers existent déjà : choisis Écraser, Renommer ou Ignorer, ou lance (Forcer).",emptyMsg:"C'est bien vide ici !",gL:"Liens",gF:"Si le fichier existe déjà :",gD:"Téléchargements",hostdirs:"Sous-dossiers par hébergeur",purgeDead:"Effacer morts",gDl:"Gestion des Téléchargements",gFile:"Gestion de la file d'attente"},
-en:{downloads:"Downloads",settings:"Settings",dir:"Download to",key:"AllDebrid key",conc:"Number of simultaneous downloads",download:"Download",browse:"Browse…",save:"Save configuration",allIgnore:"Ignore all",allDel:"Delete all",allDelFin:"Delete finished",cancel:"Cancel",del:"Delete",overwrite:"Overwrite",ignore:"Ignore",rename:"Rename",ph:"one link per line...",nodir:"No folder chosen",keyph:"your API key",pause:"Pause all",resume:"Resume all",stopall:"Stop all",tabLinks:"Pasted links",tabDl:"Downloads",add:"Add",send:"Send",clean:"Clean dead links",allDl:"Download all",allCancel:"Cancel all",force:"Force",tipClean:"Removes dead links from the list.",tipCancel:"Empties the whole pasted-links list.",tipDl:"Downloads the link. If the file exists, asks to overwrite or ignore.",tipForce:"Downloads the link and overwrites the existing file without asking.",needPol:"Some files already exist: choose Overwrite, Rename or Ignore, or use (Force).",emptyMsg:"It's pretty empty here!",gL:"Links",gF:"If the file already exists:",gD:"Downloads",hostdirs:"Hoster subfolders",purgeDead:"Delete dead",gDl:"Download management",gFile:"Queue management"},
-es:{downloads:"Descargas",settings:"Ajustes",dir:"Descargar en",key:"Clave AllDebrid",conc:"Número de descargas simultáneas",download:"Descargar",browse:"Explorar…",save:"Guardar configuración",allIgnore:"Ignorar todo",allDel:"Eliminar todo",allDelFin:"Borrar terminados",cancel:"Cancelar",del:"Eliminar",overwrite:"Sobrescribir",ignore:"Ignorar",rename:"Renombrar",ph:"un enlace por línea...",nodir:"Ninguna carpeta",keyph:"tu clave API",pause:"Pausa todo",resume:"Reanudar todo",stopall:"Detener todo",tabLinks:"Enlaces pegados",tabDl:"Descargas",add:"Añadir",send:"Enviar",clean:"Limpiar enlaces muertos",allDl:"Descargar todo",allCancel:"Cancelar todo",force:"Forzar",tipClean:"Quita los enlaces muertos de la lista.",tipCancel:"Vacía toda la lista de enlaces pegados.",tipDl:"Descarga el enlace. Si el archivo existe, pregunta sobrescribir o ignorar.",tipForce:"Descarga el enlace y sobrescribe el archivo existente sin preguntar.",needPol:"Ya existen archivos: elige Sobrescribir, Renombrar o Ignorar, o usa (Forzar).",emptyMsg:"¡Qué vacío aquí!",gL:"Enlaces",gF:"Si el archivo ya existe:",gD:"Descargas",hostdirs:"Subcarpetas por hoster",purgeDead:"Borrar muertos",gDl:"Gestión de descargas",gFile:"Gestión de la cola"},
-de:{downloads:"Downloads",settings:"Einstellungen",dir:"Download nach",key:"AllDebrid-Schlüssel",conc:"Anzahl gleichzeitiger Downloads",download:"Download",browse:"Durchsuchen…",save:"Konfiguration speichern",allIgnore:"Alle ignorieren",allDel:"Alle löschen",allDelFin:"Fertige löschen",cancel:"Abbrechen",del:"Löschen",overwrite:"Überschreiben",ignore:"Ignorieren",rename:"Umbenennen",ph:"ein Link pro Zeile...",nodir:"Kein Ordner",keyph:"dein API-Schlüssel",pause:"Alle pausieren",resume:"Alle fortsetzen",stopall:"Alle stoppen",tabLinks:"Eingefügte Links",tabDl:"Downloads",add:"Hinzufügen",send:"Senden",clean:"Tote Links entfernen",allDl:"Alle laden",allCancel:"Alle abbrechen",force:"Erzwingen",tipClean:"Entfernt tote Links aus der Liste.",tipCancel:"Leert die gesamte Liste eingefügter Links.",tipDl:"Lädt den Link. Wenn die Datei existiert, fragt nach Überschreiben oder Ignorieren.",tipForce:"Lädt den Link und überschreibt die vorhandene Datei ohne Nachfrage.",needPol:"Dateien existieren bereits: wähle Überschreiben, Umbenennen oder Ignorieren, oder nutze (Erzwingen).",emptyMsg:"Es ist schön leer hier!",gL:"Links",gF:"Wenn die Datei bereits existiert:",gD:"Downloads",hostdirs:"Unterordner pro Hoster",purgeDead:"Tote löschen",gDl:"Download-Verwaltung",gFile:"Warteschlangenverwaltung"},
-it:{downloads:"Download",settings:"Impostazioni",dir:"Scarica in",key:"Chiave AllDebrid",conc:"Numero di download simultanei",download:"Scarica",browse:"Sfoglia…",save:"Salva configurazione",allIgnore:"Ignora tutto",allDel:"Elimina tutto",allDelFin:"Elimina finiti",cancel:"Annulla",del:"Elimina",overwrite:"Sovrascrivi",ignore:"Ignora",rename:"Rinomina",ph:"un link per riga...",nodir:"Nessuna cartella",keyph:"la tua chiave API",pause:"Pausa tutto",resume:"Riprendi tutto",stopall:"Ferma tutto",tabLinks:"Link incollati",tabDl:"Download",add:"Aggiungi",send:"Invia",clean:"Pulisci link morti",allDl:"Scarica tutto",allCancel:"Annulla tutto",force:"Forza",tipClean:"Rimuove i link morti dalla lista.",tipCancel:"Svuota tutta la lista di link incollati.",tipDl:"Scarica il link. Se il file esiste, chiede se sovrascrivere o ignorare.",tipForce:"Scarica il link e sovrascrive il file esistente senza chiedere.",needPol:"Alcuni file esistono già: scegli Sovrascrivi, Rinomina o Ignora, o usa (Forza).",emptyMsg:"Che vuoto qua!",gL:"Link",gF:"Se il file esiste già:",gD:"Downloads",hostdirs:"Sottocartelle per hoster",purgeDead:"Elimina morti",gDl:"Gestione download",gFile:"Gestione coda"},
-pt:{downloads:"Downloads",settings:"Configurações",dir:"Baixar para",key:"Chave AllDebrid",conc:"Número de downloads simultâneos",download:"Baixar",browse:"Procurar…",save:"Salvar configuração",allIgnore:"Ignorar tudo",allDel:"Excluir tudo",allDelFin:"Excluir concluídos",cancel:"Cancelar",del:"Excluir",overwrite:"Sobrescrever",ignore:"Ignorar",rename:"Renomear",ph:"um link por linha...",nodir:"Nenhuma pasta",keyph:"sua chave API",pause:"Pausar tudo",resume:"Retomar tudo",stopall:"Parar tudo",tabLinks:"Links colados",tabDl:"Downloads",add:"Adicionar",send:"Enviar",clean:"Limpar links mortos",allDl:"Baixar tudo",allCancel:"Cancelar tudo",force:"Forçar",tipClean:"Remove os links mortos da lista.",tipCancel:"Esvazia toda a lista de links colados.",tipDl:"Baixa o link. Se o arquivo existir, pergunta sobrescrever ou ignorar.",tipForce:"Baixa o link e sobrescreve o arquivo existente sem perguntar.",needPol:"Alguns arquivos já existem: escolha Sobrescrever, Renomear ou Ignorar, ou use (Forçar).",emptyMsg:"Está bem vazio aqui!",gL:"Links",gF:"Se o arquivo já existir:",gD:"Downloads",hostdirs:"Subpastas por hoster",purgeDead:"Excluir mortos",gDl:"Gerenciamento de downloads",gFile:"Gerenciamento da fila"}};
+fr:{downloads:"Téléchargements",settings:"Réglages",dir:"Télécharger vers",key:"Clé AllDebrid",conc:"Nombre de téléchargements simultanés",download:"Télécharger",browse:"Parcourir…",save:"Sauvegarder la configuration",allIgnore:"Tout ignorer",allDel:"Tout supprimer",allDelFin:"Supprimer terminés",cancel:"Annuler",del:"Supprimer",overwrite:"Écraser",ignore:"Ignorer",rename:"Renommer",ph:"un lien par ligne...",nodir:"Aucun dossier choisi",keyph:"ta clé API",pause:"Tout en pause",resume:"Tout reprendre",stopall:"Tout arrêter",tabLinks:"Liens collés",tabDl:"Téléchargements",add:"Ajouter",send:"Envoyer",clean:"Nettoyer les liens morts",allDl:"Tout télécharger",allCancel:"Tout annuler",force:"Forcer",tipClean:"Retire les liens morts de la liste.",tipCancel:"Vide toute la liste des liens collés.",tipDl:"Télécharge le lien. Si le fichier existe déjà, te propose d'écraser ou d'ignorer.",tipForce:"Télécharge le lien et écrase sans demander le fichier existant.",needPol:"Des fichiers existent déjà : choisis Écraser, Renommer ou Ignorer, ou lance (Forcer).",emptyMsg:"C'est bien vide ici !",gL:"Liens",gF:"Si le fichier existe déjà :",gD:"Téléchargements",hostdirs:"Sous-dossiers par hébergeur",purgeDead:"Effacer morts",gDl:"Gestion des Téléchargements",gFile:"Gestion de la file d'attente",retry:"Réessayer"},
+en:{downloads:"Downloads",settings:"Settings",dir:"Download to",key:"AllDebrid key",conc:"Number of simultaneous downloads",download:"Download",browse:"Browse…",save:"Save configuration",allIgnore:"Ignore all",allDel:"Delete all",allDelFin:"Delete finished",cancel:"Cancel",del:"Delete",overwrite:"Overwrite",ignore:"Ignore",rename:"Rename",ph:"one link per line...",nodir:"No folder chosen",keyph:"your API key",pause:"Pause all",resume:"Resume all",stopall:"Stop all",tabLinks:"Pasted links",tabDl:"Downloads",add:"Add",send:"Send",clean:"Clean dead links",allDl:"Download all",allCancel:"Cancel all",force:"Force",tipClean:"Removes dead links from the list.",tipCancel:"Empties the whole pasted-links list.",tipDl:"Downloads the link. If the file exists, asks to overwrite or ignore.",tipForce:"Downloads the link and overwrites the existing file without asking.",needPol:"Some files already exist: choose Overwrite, Rename or Ignore, or use (Force).",emptyMsg:"It's pretty empty here!",gL:"Links",gF:"If the file already exists:",gD:"Downloads",hostdirs:"Hoster subfolders",purgeDead:"Delete dead",gDl:"Download management",gFile:"Queue management",retry:"Retry"},
+es:{downloads:"Descargas",settings:"Ajustes",dir:"Descargar en",key:"Clave AllDebrid",conc:"Número de descargas simultáneas",download:"Descargar",browse:"Explorar…",save:"Guardar configuración",allIgnore:"Ignorar todo",allDel:"Eliminar todo",allDelFin:"Borrar terminados",cancel:"Cancelar",del:"Eliminar",overwrite:"Sobrescribir",ignore:"Ignorar",rename:"Renombrar",ph:"un enlace por línea...",nodir:"Ninguna carpeta",keyph:"tu clave API",pause:"Pausa todo",resume:"Reanudar todo",stopall:"Detener todo",tabLinks:"Enlaces pegados",tabDl:"Descargas",add:"Añadir",send:"Enviar",clean:"Limpiar enlaces muertos",allDl:"Descargar todo",allCancel:"Cancelar todo",force:"Forzar",tipClean:"Quita los enlaces muertos de la lista.",tipCancel:"Vacía toda la lista de enlaces pegados.",tipDl:"Descarga el enlace. Si el archivo existe, pregunta sobrescribir o ignorar.",tipForce:"Descarga el enlace y sobrescribe el archivo existente sin preguntar.",needPol:"Ya existen archivos: elige Sobrescribir, Renombrar o Ignorar, o usa (Forzar).",emptyMsg:"¡Qué vacío aquí!",gL:"Enlaces",gF:"Si el archivo ya existe:",gD:"Descargas",hostdirs:"Subcarpetas por hoster",purgeDead:"Borrar muertos",gDl:"Gestión de descargas",gFile:"Gestión de la cola",retry:"Reintentar"},
+de:{downloads:"Downloads",settings:"Einstellungen",dir:"Download nach",key:"AllDebrid-Schlüssel",conc:"Anzahl gleichzeitiger Downloads",download:"Download",browse:"Durchsuchen…",save:"Konfiguration speichern",allIgnore:"Alle ignorieren",allDel:"Alle löschen",allDelFin:"Fertige löschen",cancel:"Abbrechen",del:"Löschen",overwrite:"Überschreiben",ignore:"Ignorieren",rename:"Umbenennen",ph:"ein Link pro Zeile...",nodir:"Kein Ordner",keyph:"dein API-Schlüssel",pause:"Alle pausieren",resume:"Alle fortsetzen",stopall:"Alle stoppen",tabLinks:"Eingefügte Links",tabDl:"Downloads",add:"Hinzufügen",send:"Senden",clean:"Tote Links entfernen",allDl:"Alle laden",allCancel:"Alle abbrechen",force:"Erzwingen",tipClean:"Entfernt tote Links aus der Liste.",tipCancel:"Leert die gesamte Liste eingefügter Links.",tipDl:"Lädt den Link. Wenn die Datei existiert, fragt nach Überschreiben oder Ignorieren.",tipForce:"Lädt den Link und überschreibt die vorhandene Datei ohne Nachfrage.",needPol:"Dateien existieren bereits: wähle Überschreiben, Umbenennen oder Ignorieren, oder nutze (Erzwingen).",emptyMsg:"Es ist schön leer hier!",gL:"Links",gF:"Wenn die Datei bereits existiert:",gD:"Downloads",hostdirs:"Unterordner pro Hoster",purgeDead:"Tote löschen",gDl:"Download-Verwaltung",gFile:"Warteschlangenverwaltung",retry:"Wiederholen"},
+it:{downloads:"Download",settings:"Impostazioni",dir:"Scarica in",key:"Chiave AllDebrid",conc:"Numero di download simultanei",download:"Scarica",browse:"Sfoglia…",save:"Salva configurazione",allIgnore:"Ignora tutto",allDel:"Elimina tutto",allDelFin:"Elimina finiti",cancel:"Annulla",del:"Elimina",overwrite:"Sovrascrivi",ignore:"Ignora",rename:"Rinomina",ph:"un link per riga...",nodir:"Nessuna cartella",keyph:"la tua chiave API",pause:"Pausa tutto",resume:"Riprendi tutto",stopall:"Ferma tutto",tabLinks:"Link incollati",tabDl:"Download",add:"Aggiungi",send:"Invia",clean:"Pulisci link morti",allDl:"Scarica tutto",allCancel:"Annulla tutto",force:"Forza",tipClean:"Rimuove i link morti dalla lista.",tipCancel:"Svuota tutta la lista di link incollati.",tipDl:"Scarica il link. Se il file esiste, chiede se sovrascrivere o ignorare.",tipForce:"Scarica il link e sovrascrive il file esistente senza chiedere.",needPol:"Alcuni file esistono già: scegli Sovrascrivi, Rinomina o Ignora, o usa (Forza).",emptyMsg:"Che vuoto qua!",gL:"Link",gF:"Se il file esiste già:",gD:"Downloads",hostdirs:"Sottocartelle per hoster",purgeDead:"Elimina morti",gDl:"Gestione download",gFile:"Gestione coda",retry:"Riprova"},
+pt:{downloads:"Downloads",settings:"Configurações",dir:"Baixar para",key:"Chave AllDebrid",conc:"Número de downloads simultâneos",download:"Baixar",browse:"Procurar…",save:"Salvar configuração",allIgnore:"Ignorar tudo",allDel:"Excluir tudo",allDelFin:"Excluir concluídos",cancel:"Cancelar",del:"Excluir",overwrite:"Sobrescrever",ignore:"Ignorar",rename:"Renomear",ph:"um link por linha...",nodir:"Nenhuma pasta",keyph:"sua chave API",pause:"Pausar tudo",resume:"Retomar tudo",stopall:"Parar tudo",tabLinks:"Links colados",tabDl:"Downloads",add:"Adicionar",send:"Enviar",clean:"Limpar links mortos",allDl:"Baixar tudo",allCancel:"Cancelar tudo",force:"Forçar",tipClean:"Remove os links mortos da lista.",tipCancel:"Esvazia toda a lista de links colados.",tipDl:"Baixa o link. Se o arquivo existir, pergunta sobrescrever ou ignorar.",tipForce:"Baixa o link e sobrescreve o arquivo existente sem perguntar.",needPol:"Alguns arquivos já existem: escolha Sobrescrever, Renomear ou Ignorar, ou use (Forçar).",emptyMsg:"Está bem vazio aqui!",gL:"Links",gF:"Se o arquivo já existir:",gD:"Downloads",hostdirs:"Subpastas por hoster",purgeDead:"Excluir mortos",gDl:"Gerenciamento de downloads",gFile:"Gerenciamento da fila",retry:"Tentar novamente"}};
 const ST={fr:{queued:"en file",downloading:"téléchargement",unlocking:"unlock",exists:"existe",same:"identique",skipped:"ignoré",paused:"en pause",done:"terminé",error:"erreur",dead:"lien mort",abandoned:"abandonné"},en:{queued:"queued",downloading:"downloading",unlocking:"unlock",exists:"exists",same:"same",skipped:"skipped",paused:"paused",done:"done",error:"error",dead:"dead link",abandoned:"abandoned"},es:{queued:"en cola",downloading:"descargando",unlocking:"unlock",exists:"existe",same:"igual",skipped:"ignorados",paused:"en pausa",done:"hecho",error:"error",dead:"enlace muerto",abandoned:"abandonado"},de:{queued:"wartend",downloading:"lädt",unlocking:"unlock",exists:"vorhanden",same:"gleich",skipped:"ignoriert",paused:"pausiert",done:"fertig",error:"Fehler",dead:"toter Link",abandoned:"aufgegeben"},it:{queued:"in coda",downloading:"scaricando",unlocking:"unlock",exists:"esiste",same:"uguale",skipped:"ignorati",paused:"in pausa",done:"fatto",error:"errore",dead:"link morto",abandoned:"abbandonato"},pt:{queued:"na fila",downloading:"baixando",unlocking:"unlock",exists:"existe",same:"igual",skipped:"ignorado",paused:"em pausa",done:"concluído",error:"erro",dead:"link morto",abandoned:"abandonado"}};
 const LS={fr:{checking:"vérification…",pending:"en attente",downloaded:"déjà téléchargé",dead:"lien mort"},en:{checking:"checking…",pending:"pending",downloaded:"already downloaded",dead:"dead link"},es:{checking:"verificando…",pending:"en espera",downloaded:"ya descargado",dead:"enlace muerto"},de:{checking:"prüfe…",pending:"wartend",downloaded:"bereits geladen",dead:"toter Link"},it:{checking:"verifica…",pending:"in attesa",downloaded:"già scaricato",dead:"link morto"},pt:{checking:"verificando…",pending:"em espera",downloaded:"já baixado",dead:"link morto"}};
 const lst=s=>(LS[lang][s]||LS.fr[s]||s);
@@ -819,9 +894,10 @@ const hasFin=(j.downloads||[]).some(x=>['done','same','skipped','error','abandon
  const active=['queued','downloading','unlocking'].includes(d.status);
  const done=d.status==='done'||d.status==='same';
  return `<div class="item" style="${done?'background:#265f3c;border-color:#4ade80':(d.status==='dead'||d.status==='abandoned'||d.status==='error')?'background:#5f2626;border-color:#f87171':d.status==='skipped'?'background:#7c4a12;border-color:#fb923c':active?'background:#1c2f4a;border-color:#60a5fa':''}"><div class="name" title="${esc(d.name)}">${esc(d.name)}</div><div class="url" title="${esc(d.url)}">${esc(d.url)}</div>
- <div class="row"><div class="bar"><div style="width:${p}%"></div></div>${d.status==='exists'?`<button onclick="ow(${d.id},1)">${t('overwrite')}</button><button class="ghost" onclick="ow(${d.id},2)">${t('rename')}</button><button class="ghost" onclick="ow(${d.id},0)">${t('ignore')}</button>`:`<button class="ghost" onclick="del(${d.id})">${active?t('cancel'):t('del')}</button>`}</div>
+ <div class="row"><div class="bar"><div style="width:${p}%"></div></div>${d.status==='exists'?`<button onclick="ow(${d.id},1)">${t('overwrite')}</button><button class="ghost" onclick="ow(${d.id},2)">${t('rename')}</button><button class="ghost" onclick="ow(${d.id},0)">${t('ignore')}</button>`:`${['error','abandoned','dead'].includes(d.status)?`<button onclick="retry(${d.id})">${t('retry')}</button>`:''}<button class="ghost" onclick="del(${d.id})">${active?t('cancel'):t('del')}</button>`}</div>
  <div class="meta">${st(d.status)} · ${(d.done/1048576).toFixed(1)} Mo ${d.eta?`· ${Math.floor(d.eta/60)}:${String(d.eta%60).padStart(2,'0')}`:''} ${d.error?'· '+esc(d.error):''}</div>${d.direct?`<div class="meta"><a href="${esc(d.direct)}" target="_blank" style="color:#60a5fa;font-size:.7rem;word-break:break-all">⬇ ${esc(d.direct)}</a></div>`:''}</div>`;}).join('')||TW();}
 async function del(id){await fetch('/api/remove',{method:'POST',body:JSON.stringify({id})});refresh();}
+async function retry(id){await fetch('/api/retry',{method:'POST',body:JSON.stringify({id})});refresh();}
 async function ow(id,m){await fetch('/api/overwrite',{method:'POST',body:JSON.stringify({id,mode:m})});refresh();}
 async function clr(){await fetch('/api/clear',{method:'POST'});refresh();}
 async function purge(){await fetch('/api/purge',{method:'POST'});refresh();}
